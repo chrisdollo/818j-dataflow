@@ -1,0 +1,252 @@
+% Project tracker for CMSC818J: Dataflow Choice for Dual-Sparse LLMs
+% Updated at every project step. Build: cd doc && latexmk -pdf tracker.tex
+\documentclass[conference,10pt]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{cite}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\Nstar}{N^{\ast}}
+
+\begin{document}
+
+\title{Dataflow Choice for Dual-Sparse LLMs:\\ Prefill vs.\ Decode\\
+\large Project Tracker --- CMSC818J, Fall 2026}
+
+\author{\IEEEauthorblockN{Chris Dollo}
+\IEEEauthorblockA{University of Maryland, College Park\\
+Last updated: November 27, 2026}}
+
+\maketitle
+
+\begin{abstract}
+This project tests whether the best sparse-accelerator dataflow for an LLM
+layer changes between prefill and decode when both weights and activations
+are sparse, and finds the token count $\Nstar$ at which the winner flips.
+Real sparsity masks from Llama-3.2-1B (Wanda weight pruning, TEAL-style
+activation thresholding) feed an analytical roofline cost model of
+inner-product, outer-product and Gustavson dataflows plus dense and
+weight-sparse-only baselines.
+\end{abstract}
+
+% ---------------------------------------------------------------------------
+\section{Motivation}
+
+LLM inference has two stages with very different behaviour. \emph{Prefill}
+processes the whole prompt at once and is compute-heavy. \emph{Decode}
+generates one token at a time and is memory-bound: every weight is read for
+very little arithmetic.
+
+Two kinds of sparsity can reduce this cost. Weight pruning zeroes 30--70\% of
+the weights, fixed after pruning~\cite{wanda}. Activation thresholding zeroes
+small activations at runtime, so the matching weight rows need not be
+read~\cite{teal}. Recent dual-sparse work exploits both, but only for decode
+at batch size~1 with a single fixed dataflow~\cite{celty}.
+
+Every linear layer computes $Y = XW$ with $X \in \mathbb{R}^{N\times K}$
+(tokens $\times$ features) and $W \in \mathbb{R}^{K\times M}$. In decode
+($N{=}1$), a zero activation $x_k$ removes all of row $k$ of $W$. In prefill,
+row $k$ can be skipped only if column $k$ of $X$ is zero for \emph{all} $N$
+tokens processed together. With independent zeros at sparsity $s$,
+\begin{equation}
+  P(\text{row } k \text{ skippable}) = s^{N},
+\end{equation}
+which collapses quickly ($s{=}0.5$, $N{=}8$ gives 0.4\%). Weight sparsity, by
+contrast, survives for every token. Decode is therefore sparse $W$ $\times$
+sparse $x$, while prefill drifts toward sparse $W$ $\times$ mostly dense $X$:
+two different workloads that may favour different dataflows.
+
+Prior accelerator work shows that no single SpGEMM dataflow wins on every
+input~\cite{flexagon,spada,misam}, and stage-separated LLM hardware is now
+being built~\cite{chiplet}. Whether prefill and decode want different
+dataflows therefore tells designers directly what each stage's hardware
+should run. Nobody has yet asked this question.
+
+\noindent\textbf{Research question.} With realistic weight and activation
+sparsity, which SpGEMM dataflow minimizes cycles and DRAM traffic in prefill
+versus decode, and at what token count $\Nstar$ does the winner flip?
+\begin{itemize}
+  \item \textbf{RQ1 (Collapse).} How fast does skippable activation sparsity
+    fall with $N$, compared with $s^N$?
+  \item \textbf{RQ2 (Winner per stage).} Which dataflow wins at $N{=}1$ and at
+    $N{=}64$--$1024$, and does any beat dense and weight-sparse-only GEMM in
+    prefill?
+  \item \textbf{RQ3 (Crossover).} Where is $\Nstar$, and how does it move with
+    weight and activation sparsity, token tile size $T$, and layer type?
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\section{Background}
+
+\subsection{SpGEMM Dataflows}
+A dataflow is a loop order, and each order skips different zeros.
+\emph{Inner product} (IP) computes each output as a dot product of a row of
+$X$ and a column of $W$, intersecting nonzero indices with no merging, but
+reads $W$ by columns. \emph{Outer product} (OP) multiplies column $k$ of $X$
+by row $k$ of $W$; it skips $k$ only under the all-zero rule but produces
+partial sums that must be merged. \emph{Gustavson} (row-wise) scales the $W$
+rows selected by each token's nonzeros, skipping per token but possibly
+re-reading a row for many tokens. Flexagon~\cite{flexagon} supports all
+three in one accelerator; Spada~\cite{spada} and Misam~\cite{misam} show the
+best choice depends on the sparsity pattern.
+
+\subsection{Sparsity in LLMs}
+Wanda~\cite{wanda} prunes weights by $|W|\cdot\|X\|$ in one pass without
+retraining. TEAL~\cite{teal} applies per-layer magnitude thresholds to
+activations of SiLU LLMs, again training-free. Celty~\cite{celty} combines
+both in a decode-only GPU SpMSpV kernel.
+
+\subsection{Analytical Modelling}
+Sparseloop~\cite{sparseloop} models sparse accelerators analytically through
+traffic, skipping and metadata costs. We follow the same approach with a
+roofline: $\text{cycles} = \max(\text{compute}, \text{DRAM bytes} /
+\text{bandwidth})$.
+
+% ---------------------------------------------------------------------------
+\section{Setup and Design Choices}
+
+\subsection{Models and Sparsity}
+Llama-3.2-1B is the primary model, with Qwen3-1.7B as a second model if time
+allows; both use SwiGLU like larger LLMs and fit on a Colab T4 or Mac MPS.
+We run FP32 on the T4 (no native BF16; FP16 can overflow) and BF16 on MPS.
+Weights are pruned with unstructured Wanda at 30/50/70\% using 128 C4
+calibration samples. Activations are thresholded per layer to 30/50/70\%,
+giving a full $3\times3$ grid. Raw activations are captured once per pruned
+model and thresholded offline, so the grid costs no extra GPU time.
+
+\subsection{Workload Coverage}
+Masks are captured on WikiText-2 for the q, k, v, o, gate, up and down
+projections in early, middle and late blocks. Attention score math is out of
+scope. Token counts are $N \in \{1, 2, 4, \dots, 1024\}$ consecutive tokens
+of one prompt; the first token is reported separately because of its
+unusually large activations. Token tile sizes are $T \in \{1, 4, 16, 64,
+\dots, N\}$.
+
+\subsection{Cost Model}
+An own analytical model in Python/NumPy evaluates IP, OP and Gustavson plus
+two baselines (dense GEMM; weight-sparse-only GEMM). Each dataflow has an
+explicit loop nest, tile sizes and Flexagon's compressed formats with one
+fixed operand orientation. The hardware configuration (PE count, on-chip
+buffer, DRAM bandwidth, FP16 values with bitmap metadata) defaults to
+Flexagon's evaluated design; buffer size and bandwidth are swept.
+
+Table~\ref{tab:tools} lists the tools.
+
+\begin{table}[t]
+\centering
+\caption{Tools and Environment}
+\label{tab:tools}
+\begin{tabular}{@{}>{\raggedright}p{0.30\columnwidth}>{\raggedright\arraybackslash}p{0.60\columnwidth}@{}}
+\toprule
+\textbf{Purpose} & \textbf{Tool} \\
+\midrule
+Model loading & PyTorch, Hugging Face Transformers \\
+Data & Hugging Face Datasets (C4, WikiText-2) \\
+Mask capture & Google Colab (T4) / Mac MPS \\
+Cost model & Python, NumPy \\
+Testing & pytest \\
+Plots & Matplotlib \\
+Write-up & \LaTeX{} (IEEEtran) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Metrics}
+Skippable activation sparsity, effectual MACs, DRAM bytes (including the
+cost of compressing $X$ at runtime), roofline cycles, winner by cycles,
+$\Nstar$, and perplexity for each sparsity level.
+
+% ---------------------------------------------------------------------------
+\section{Phases}
+
+\subsection{Phase 1: Setup and Cost Model Skeleton (Nov 27--Dec 1)}
+The goal is a working cost model before any GPU work, since it is the
+critical path. We implement IP, OP, Gustavson and the two baselines with
+explicit loop nests, and test them on tiny hand-checked matrices, dense
+inputs and random independent masks. We expect all dataflows to match the
+dense baseline on dense inputs, and the random masks to reproduce the $s^N$
+curve that serves as the RQ1 reference.
+
+\subsection{Phase 2: Sparsify and Check Accuracy (Dec 1--3)}
+The goal is sparse Llama-3.2-1B variants with known accuracy cost. We measure
+dense WikiText-2 perplexity, prune with Wanda at 30/50/70\%, calibrate
+per-layer activation thresholds at 30/50/70\%, and fill a perplexity table
+over the grid. We expect modest perplexity increases at 30--50\% and a
+sharp rise at 70\%.
+
+\subsection{Phase 3: Capture Masks and Measure the Collapse (Dec 4--6)}
+The goal is to answer RQ1. Hooks on all seven projections save weight masks
+and raw activations, which are thresholded offline, and skippable activation
+sparsity is computed versus $N$. We expect it to fall well below the
+per-element level by $N{=}16$, but more slowly than $s^N$ because
+activations are correlated across tokens (H1).
+
+\subsection{Phase 4: Run the Sweep (Dec 7--9)}
+The goal is to answer RQ2 and RQ3. We run the cost model over layers,
+the sparsity grid, $N$ and $T$, then record the winner per stage, layer and
+sparsity level and locate $\Nstar$. We expect OP/Gustavson to win decode, a
+different dataflow (close to dense) to win long prefill (H2), and $\Nstar$
+to be in the tens of tokens, growing with both sparsity levels (H3).
+
+\subsection{Phase 5: Sensitivity and Second Model (Dec 10--11)}
+The goal is to check that $\Nstar$ reflects sparsity rather than one
+hardware choice. We sweep on-chip buffer size and DRAM bandwidth and, if
+time allows, run Qwen3-1.7B through the same pipeline. We expect $\Nstar$
+to shift with hardware but keep the same qualitative trend across models.
+
+\subsection{Phase 6: Write-Up (Dec 12--14)}
+The goal is the final deliverables. We write a six-page workshop-style
+report, prepare class slides and clean the repository and notebook. We
+expect a headline plot of the winning dataflow versus $N$ with $\Nstar$
+marked, plus collapse, traffic, winner-map and roofline figures.
+
+% ---------------------------------------------------------------------------
+\begin{thebibliography}{9}
+
+\bibitem{celty}
+R.~Yin and P.~Panda, ``Celty: SpMSpV GPU kernel and SIMT co-design for
+efficient dual-sparse LLM inference,'' in \emph{Proc. ICCAD}, 2026,
+arXiv:2608.01536.
+
+\bibitem{flexagon}
+F.~Mu\~noz-Mart\'inez, R.~Garg, M.~Pellauer, J.~L.~Abell\'an, M.~E.~Acacio,
+and T.~Krishna, ``Flexagon: A multi-dataflow sparse-sparse matrix
+multiplication accelerator for efficient DNN processing,'' in \emph{Proc.
+ASPLOS}, 2023.
+
+\bibitem{spada}
+Z.~Li \emph{et al.}, ``Spada: Accelerating sparse matrix multiplication with
+adaptive dataflow,'' in \emph{Proc. ASPLOS}, 2023.
+
+\bibitem{misam}
+S.~Yadav, A.~Namjoo, and B.~Asgari, ``Misam: Machine learning assisted
+dataflow selection in accelerators for sparse matrix multiplication,'' in
+\emph{Proc. MICRO}, 2025.
+
+\bibitem{sparseloop}
+Y.~N.~Wu, P.-A.~Tsai, A.~Parashar, V.~Sze, and J.~S.~Emer, ``Sparseloop: An
+analytical approach to sparse tensor accelerator modeling,'' in \emph{Proc.
+MICRO}, 2022.
+
+\bibitem{wanda}
+M.~Sun, Z.~Liu, A.~Bair, and J.~Z.~Kolter, ``A simple and effective pruning
+approach for large language models,'' in \emph{Proc. ICLR}, 2024.
+
+\bibitem{teal}
+J.~Liu, P.~Ponnusamy, T.~Cai, H.~Guo, Y.~Kim, and B.~Athiwaratkun,
+``Training-free activation sparsity in large language models,'' in
+\emph{Proc. ICLR}, 2025.
+
+\bibitem{chiplet}
+Zhu \emph{et al.}, ``One chiplet to build them all: Cost-efficient hardware
+specialization for stage-separated LLM inference,'' in \emph{Proc. MICRO},
+2026.
+
+\end{thebibliography}
+
+\end{document}
