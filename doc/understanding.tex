@@ -1,0 +1,534 @@
+% Plain-language explainer of the CMSC818J project, built from the ground up.
+% Build: cd doc && latexmk -pdf understanding.tex && latexmk -c
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage[most]{tcolorbox}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{nz}{HTML}{3B6EA8}
+\definecolor{zr}{HTML}{EDEDED}
+\definecolor{hl}{HTML}{C8553D}
+\definecolor{boxbg}{HTML}{F4F7FB}
+
+\newtcolorbox{keyidea}[1][]{colback=boxbg,colframe=nz,boxrule=0.6pt,arc=2pt,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,fonttitle=\bfseries,title={#1}}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+
+% grid cell helper: \cell{x}{y}{color}
+\newcommand{\cell}[3]{\fill[#3] (#1,#2) rectangle ++(0.9,0.9);}
+
+\title{Understanding the Project, From the Ground Up\\[4pt]
+\large Does Structured Sparsity Reduce the Need for Dynamic Scheduling?}
+\author{CMSC818J, Fall 2026}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{keyidea}[The whole project in three sentences]
+Special chips for sparse math use clever \emph{runtime} tricks to keep all
+their workers busy when the zeros in the data are scattered unevenly. If we
+prune a neural network so its zeros follow a neat, regular pattern, those
+tricks might no longer be needed. We test whether that is true, using a
+simulator of one such chip (SegFold) on real image-model layers, and we find
+out which of its tricks still matter.
+\end{keyidea}
+
+The rest of this document builds up every piece needed to understand that
+paragraph, one step at a time. Each section ends with a one-line takeaway.
+
+\tableofcontents
+\newpage
+
+% ===========================================================================
+\section{Step 1: A Neural-Network Layer Is a Matrix Multiplication}
+
+Almost all the work in a neural network is matrix multiplication. A layer
+takes an input matrix and multiplies it by a matrix of learned numbers:
+\[
+  C = W \times X
+\]
+\begin{itemize}
+  \item $W$ is the \textbf{weight} matrix ($M \times K$). It is learned during
+    training and fixed afterwards.
+  \item $X$ is the \textbf{activation} matrix ($K \times N$). It is the data
+    flowing through the network, so it changes with every image.
+  \item $C$ is the \textbf{output} ($M \times N$).
+\end{itemize}
+
+Each output value is a sum of products:
+\[
+  C[i,j] = \sum_{k} W[i,k] \cdot X[k,j].
+\]
+Each product $W[i,k]\cdot X[k,j]$ is one \textbf{multiply--accumulate
+(MAC)}. Counting MACs is a simple way to count work.
+
+\textbf{Convolutions become matrix multiplications too.} An image model like
+ResNet-50 is mostly convolution layers. A standard trick called
+\emph{im2col} rearranges the image patches into the columns of a matrix, so
+a convolution turns into the same $C = W \times X$ form. We use this trick
+and only measure the matrix multiplication itself.
+
+\begin{keyidea}[Takeaway]
+Every layer we study is one big multiplication $C = W \times X$. Fewer
+multiplications means faster.
+\end{keyidea}
+
+% ===========================================================================
+\section{Step 2: Sparsity Means Zeros We Can Skip}
+
+If $W[i,k]=0$ or $X[k,j]=0$, the product is zero and can be skipped. A matrix
+with many zeros is called \textbf{sparse}. \textbf{Density} is the fraction
+of entries that are \emph{not} zero (50\% density means half are zero).
+
+Zeros come from two places:
+\begin{enumerate}
+  \item \textbf{Weight sparsity (from pruning).} After training, we set the
+    smallest weights to zero on purpose. The network still works reasonably
+    well. These zeros are \emph{fixed}: the same for every input.
+  \item \textbf{Activation sparsity (from ReLU).} ResNet-50 uses the ReLU
+    function, which turns every negative number into zero. So roughly half
+    the activations are zero, but \emph{which} ones depends on the image.
+    These zeros are \emph{unpredictable}.
+\end{enumerate}
+
+Vision transformers like DeiT-Tiny use a smoother function (GELU), so their
+activations are almost never exactly zero. That is why the project treats
+ResNet-50 as the ``sparse activations'' case.
+
+\begin{keyidea}[Takeaway]
+Weight zeros are fixed and we choose where they go. Activation zeros change
+with every image and we do not control them.
+\end{keyidea}
+
+% ===========================================================================
+\section{Step 3: Three Ways to Prune the Weights}
+
+When we prune, we choose a \emph{pattern} for where the zeros go. All three
+patterns below keep exactly 50\% of the weights; only the arrangement
+differs (dark = kept, light = pruned).
+
+\begin{center}
+\begin{tikzpicture}[scale=0.42]
+  % Unstructured
+  \foreach \y/\row in {3/{1,0,1,1,0,1,0,0},2/{0,0,1,0,1,1,1,1},1/{1,1,0,1,0,0,0,1},0/{0,1,0,0,1,0,1,1}} {
+    \foreach \v [count=\x from 0] in \row {
+      \ifnum\v=1 \cell{\x}{\y}{nz} \else \cell{\x}{\y}{zr} \fi
+    }
+  }
+  \node at (4,-1) {\small Unstructured};
+  % 2:4
+  \begin{scope}[xshift=10cm]
+  \foreach \y/\row in {3/{1,0,0,1,0,1,1,0},2/{0,1,1,0,1,0,0,1},1/{1,1,0,0,0,0,1,1},0/{0,0,1,1,1,0,1,0}} {
+    \foreach \v [count=\x from 0] in \row {
+      \ifnum\v=1 \cell{\x}{\y}{nz} \else \cell{\x}{\y}{zr} \fi
+    }
+  }
+  \draw[hl,thick] (0,-0.05) rectangle (3.95,3.95);
+  \draw[hl,thick] (4,-0.05) rectangle (7.95,3.95);
+  \node at (4,-1) {\small N:M (2:4)};
+  \end{scope}
+  % Tile-wise
+  \begin{scope}[xshift=20cm]
+  \foreach \y in {0,...,3} {
+    \foreach \x in {0,...,7} {
+      \pgfmathtruncatemacro{\keep}{(\y>=2 && (\x==0 || \x==2 || \x==5 || \x==7)) || (\y<2 && (\x==1 || \x==3 || \x==4 || \x==6)) ? 1 : 0}
+      \ifnum\keep=1 \cell{\x}{\y}{nz} \else \cell{\x}{\y}{zr} \fi
+    }
+  }
+  \draw[hl,thick] (0,1.95) rectangle (7.95,3.95);
+  \draw[hl,thick] (0,-0.05) rectangle (7.95,1.95);
+  \node at (4,-1) {\small Tile-wise};
+  \end{scope}
+\end{tikzpicture}
+\end{center}
+
+\begin{itemize}
+  \item \textbf{Unstructured:} remove the smallest weights wherever they are.
+    Zeros are scattered; some rows keep many weights, others few.
+  \item \textbf{N:M (e.g.\ 2:4):} in every group of 4 consecutive weights in
+    a row, keep exactly 2. Every row ends up with exactly the same number of
+    weights. 1:4 keeps 25\%, 1:8 keeps 12.5\%.
+  \item \textbf{Tile-wise:} cut the matrix into tiles (blocks of rows) and
+    inside each tile remove whole columns, so every row in a tile has the
+    same pattern. Zeros come in large aligned blocks.
+\end{itemize}
+
+\textbf{Matched density.} We always compare patterns at the \emph{same}
+total density (50\% vs.\ 50\%, 25\% vs.\ 25\%). Otherwise a pattern could
+look faster just because it has fewer weights, not because of its shape.
+
+\begin{keyidea}[Takeaway]
+Unstructured is irregular; N:M and tile-wise are regular. Same number of
+weights, different arrangement.
+\end{keyidea}
+
+% ===========================================================================
+\section{Step 4: How a Sparse Accelerator Divides the Work}
+
+An \textbf{accelerator} is a chip built for one kind of job. SegFold has a
+grid of $16 \times 16 = 256$ small calculators called \textbf{processing
+elements (PEs)}. The part that matters for us is how work is assigned to the
+16 rows of PEs:
+
+\begin{center}
+\begin{tikzpicture}[scale=0.55]
+  \foreach \r in {0,...,3} {
+    \node[anchor=east] at (-0.3,3.45-\r) {\small row \r\ of $W$};
+    \draw[->,thick,gray] (0,3.45-\r) -- (1.6,3.45-\r);
+    \foreach \c in {0,...,7} \draw[fill=boxbg,draw=nz] (2+\c,3-\r) rectangle ++(0.9,0.9);
+    \node[anchor=west] at (10.2,3.45-\r) {\small PE row \r};
+  }
+  \node at (6,-1.2) {\small \dots\ and so on for 16 rows, then the next block of 16 rows starts};
+  \draw[->,thick,hl] (6,6) -- (6,4.1);
+  \node[hl,anchor=south] at (6,6) {\small row $k$ of $X$ is \emph{broadcast} to every PE row that needs it};
+\end{tikzpicture}
+\end{center}
+
+\begin{itemize}
+  \item The rows of $W$ are split into \textbf{blocks of 16}. Row $i$ of a
+    block always goes to PE row $i$. This assignment is fixed.
+  \item Each PE row builds one row of the output $C$.
+  \item The rows of $X$ are fed in one at a time and \textbf{broadcast}
+    (sent at once) to every PE row whose $W$ row has a nonzero in that
+    position.
+\end{itemize}
+
+So the chip's job is a sequence of decisions: \emph{which row of $X$ do I
+send next, and where exactly do its values land?}
+
+\begin{keyidea}[Takeaway]
+16 PE rows work side by side, one per row of $W$. A block of 16 rows is only
+finished when its slowest PE row is finished.
+\end{keyidea}
+
+% ===========================================================================
+\section{Step 5: Effective Work, and Why Neat Weights Are Not Enough}
+
+How much work does PE row $i$ have? For each nonzero weight $W[i,k]$, it must
+multiply by every nonzero in row $k$ of $X$:
+\[
+  \text{work}(i) \;=\; \sum_{k \text{ where } W[i,k]\neq 0} \big(\text{number of nonzeros in row } k \text{ of } X\big).
+\]
+This is the \textbf{effective work}. It depends on \emph{both} matrices.
+
+\textbf{Worked example.} Take a 2:4 pattern (every row keeps 2 of 4
+weights), and an $X$ with 4 columns whose rows have 4, 1, 3 and 0 nonzeros:
+
+\begin{center}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & Weights kept (which $k$) & \# weights & Work with sparse $X$ & Work with dense $X$ \\
+\midrule
+Row 0 & $k=0,2$ & 2 & $4+3 = 7$ & $4+4 = 8$ \\
+Row 1 & $k=1,3$ & 2 & $1+0 = 1$ & $4+4 = 8$ \\
+Row 2 & $k=0,1$ & 2 & $4+1 = 5$ & $4+4 = 8$ \\
+Row 3 & $k=2,3$ & 2 & $3+0 = 3$ & $4+4 = 8$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+  \item Every row has the \emph{same} number of weights (2), because of 2:4.
+  \item With sparse $X$ (post-ReLU), the work is 7, 1, 5, 3: very uneven. Row
+    1 finishes almost immediately and then sits idle while row 0 keeps
+    going. This is \textbf{load imbalance}.
+  \item With dense $X$, every row does 8: perfectly even.
+\end{itemize}
+
+There is one subtlety. Even when the \emph{totals} are equal, rows need the
+rows of $X$ in different \emph{orders} (row 0 needs $k=0,2$; row 1 needs
+$k=1,3$). So a chip can still waste time waiting at particular moments. The
+project therefore measures both the totals (per row, per block of 16, per
+tile) and the time-related effects in the simulator (idle cycles, stalls).
+
+\begin{keyidea}[Takeaway]
+Structured pruning evens out the weights, but uneven activations can make
+the actual work uneven again. This is the central insight of the project.
+\end{keyidea}
+
+% ===========================================================================
+\section{Step 6: Static vs.\ Dynamic Scheduling}
+
+\textbf{Scheduling} means deciding what to do next. An analogy: a
+supermarket with 16 checkout lanes.
+\begin{itemize}
+  \item \textbf{Static:} the plan is fixed in advance. Every lane processes
+    item 1, then item 2, then item 3, all together. If one lane has nothing
+    to do for item 2, it waits anyway.
+  \item \textbf{Dynamic:} a supervisor watches the lanes and, moment to
+    moment, picks whichever job keeps the most lanes busy. Faster, but the
+    supervisor costs money (chip area and power).
+\end{itemize}
+
+SegFold is dynamic. It has three runtime tricks:
+\begin{enumerate}
+  \item \textbf{$k$ selection (the window).} Instead of sending the rows of
+    $X$ strictly in order, SegFold looks at the next 32 candidates (the
+    \emph{window}) and sends one that fits right now. If a row cannot be
+    placed, it skips ahead instead of waiting.
+  \item \textbf{Mapping (the lookup table).} Decides \emph{where along} a PE
+    row each incoming value lands, so it lines up with the output it belongs
+    to and does not collide with other values.
+  \item \textbf{Folding.} Lets work spill into PEs that would otherwise be
+    idle, so a busy row can borrow space.
+\end{enumerate}
+
+With all three switched off, every PE row walks through the rows of $X$ in
+the same fixed order, all together. We call that \textbf{lockstep}, and it
+is what ``static'' means for this chip.
+
+\begin{center}
+\begin{tikzpicture}[x=1.3cm,y=0.6cm]
+  % Static panel
+  \node[anchor=south] at (2,4.3) {\small \textbf{Static (lockstep)}: 4 steps};
+  \foreach \r/\need in {0/{1,0,1,0},1/{0,1,0,1},2/{1,1,0,0},3/{0,0,1,1}} {
+    \node[anchor=east] at (0,3.45-\r) {\small PE row \r};
+    \foreach \v [count=\t from 0] in \need {
+      \ifnum\v=1 \fill[nz] (\t+0.05,3-\r+0.05) rectangle ++(0.9,0.9);
+      \else \fill[zr] (\t+0.05,3-\r+0.05) rectangle ++(0.9,0.9); \fi
+    }
+  }
+  \foreach \t in {0,...,3} \node at (\t+0.5,-0.6) {\small step \the\numexpr\t+1\relax};
+  \foreach \t in {0,...,3} \node at (\t+0.5,-1.4) {\scriptsize $k{=}\t$};
+  % Dynamic panel
+  \begin{scope}[xshift=7cm]
+  \node[anchor=south] at (1,4.3) {\small \textbf{Dynamic}: 2 steps};
+  \foreach \r/\a/\b in {0/0/2,1/3/1,2/0/1,3/3/2} {
+    \node[anchor=east] at (0,3.45-\r) {\small PE row \r};
+    \fill[nz] (0.05,3-\r+0.05) rectangle ++(0.9,0.9);
+    \node[white] at (0.5,3.5-\r) {\scriptsize $k{=}\a$};
+    \fill[nz] (1.05,3-\r+0.05) rectangle ++(0.9,0.9);
+    \node[white] at (1.5,3.5-\r) {\scriptsize $k{=}\b$};
+  }
+  \node at (0.5,-0.6) {\small step 1};
+  \node at (1.5,-0.6) {\small step 2};
+  \node at (0.5,-1.4) {\scriptsize $k{=}0,3$};
+  \node at (1.5,-1.4) {\scriptsize $k{=}1,2$};
+  \end{scope}
+\end{tikzpicture}
+
+\smallskip
+{\small Dark = PE row busy, light = PE row idle. PE row 0 needs $k{=}0,2$;
+row 1 needs $k{=}1,3$; row 2 needs $k{=}0,1$; row 3 needs $k{=}2,3$.}
+\end{center}
+
+In this toy picture the static schedule takes 4 steps with half the PEs
+idle. A dynamic schedule that sends two rows of $X$ at once and picks them
+so they do not clash (step 1: $k{=}0$ and $k{=}3$; step 2: $k{=}1$ and
+$k{=}2$) keeps every PE row busy and finishes in 2. Real
+behaviour is messier, but this is the intuition.
+
+\begin{keyidea}[Takeaway]
+Dynamic scheduling fills idle gaps at runtime, but costs hardware. If the
+work were already even, the gaps would be small and the extra hardware
+would be wasted.
+\end{keyidea}
+
+% ===========================================================================
+\section{Step 7: The Research Question}
+
+Putting the pieces together:
+\begin{itemize}
+  \item Dynamic scheduling exists to fix uneven work (Step 6).
+  \item Structured pruning makes the \emph{weights} even (Step 3).
+  \item But uneven \emph{activations} can make the work uneven again
+    (Step 5).
+\end{itemize}
+
+\begin{keyidea}[The question]
+If we prune with a regular pattern, is a simple static schedule almost as
+fast as SegFold's dynamic one? Or do uneven activations keep the dynamic
+tricks worthwhile? And which trick matters most?
+\end{keyidea}
+
+\textbf{What we expect (the hypotheses), in plain words:}
+\begin{description}[font=\normalfont\bfseries,leftmargin=2.2em,style=sameline]
+  \item[H1] With dense activations, regular pruning makes the work even, so
+    dynamic scheduling helps only a little.
+  \item[H2] With sparse (ReLU) activations, dynamic scheduling still helps
+    noticeably, even with regular pruning.
+  \item[H3] The sparser the weights (50\% $\to$ 25\% $\to$ 12.5\% density),
+    the more dynamic scheduling helps.
+  \item[H4] Layers with a very large $K$ (long rows) are hard for SegFold no
+    matter what, because of a known limitation in how it splits work.
+\end{description}
+
+\textbf{What is \emph{not} new.} Other papers have already run sparse chips
+on image models, and others have already mixed static and dynamic
+scheduling. What is new here is the controlled comparison: same chip, same
+layers, same density, changing only the pruning pattern and switching
+SegFold's tricks off one at a time.
+
+% ===========================================================================
+\section{Step 8: The Experiment}
+
+\subsection{Ingredients}
+\begin{enumerate}
+  \item \textbf{Layers.} 8--12 layers from a pretrained ResNet-50, chosen to
+    cover different shapes, including at least two wide-$K$ layers.
+  \item \textbf{Activations.} Captured by running real ImageNet images
+    through the network. This gives the real, uneven ReLU zeros.
+  \item \textbf{A dense control.} The same layers with the activations made
+    fully dense. Comparing the two separates ``effect of the weight
+    pattern'' from ``effect of the activations''.
+  \item \textbf{Masks.} For each layer, unstructured, N:M and tile-wise
+    masks at 50\% and 25\% density (12.5\% optional).
+\end{enumerate}
+
+\subsection{The simulator}
+We do not build a chip. We use \textbf{SegFold's own simulator}, a program
+that imitates the chip cycle by cycle and reports how long it takes. We
+give it the zero/nonzero pattern of $W$ and $X$ (as Matrix Market files),
+and each ``variant'' is just a different settings file. No code changes.
+
+\subsection{The variant ladder}
+Starting from the full chip, we switch off one trick per step. The slowdown
+at each step tells us how much that trick was worth.
+
+\begin{center}
+\begin{tabular}{@{}clp{8.5cm}@{}}
+\toprule
+\# & Variant & What is switched off \\
+\midrule
+1 & Full          & Nothing: all tricks on (the reference). \\
+2 & In-order      & The window still looks ahead, but must take rows in order. \\
+3 & Window-1      & Only one candidate at a time: lockstep. \\
+4 & Static        & Also mapping and folding off. The main static baseline. \\
+5 & Static-sorted & Static, but the order of $X$'s rows is chosen \emph{once,
+                    before running}, by how many PE rows need each one. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The headline number is the \textbf{dynamic-scheduling benefit}:
+\[
+  \text{benefit} = \frac{\text{cycles of Static}}{\text{cycles of Full}}.
+\]
+A benefit of $1.0$ means the dynamic tricks did nothing; $2.0$ means the
+dynamic chip is twice as fast.
+
+\emph{Note from the configs audit:} the step from 3 to 4 actually switches
+off \emph{two} tricks (mapping and folding) at once. SegFold already ships a
+settings file for the in-between point, so the ladder can be split into six
+steps to measure them separately. This decision is still open.
+
+There is also one extra ``free'' static trick: \textbf{reordering the rows
+of $W$} before simulating, so each block of 16 mixes heavy and light rows.
+It costs nothing in hardware and tests whether simple preparation can
+replace runtime scheduling.
+
+\subsection{What we measure}
+\begin{itemize}
+  \item \textbf{Cycles} (time) for every variant, and the benefit ratio.
+  \item \textbf{Imbalance}: how uneven the effective work is per row, per
+    block of 16 and per tile, measured with the max/mean ratio and the
+    \emph{coefficient of variation} (CV = standard deviation $\div$ mean;
+    0 means perfectly even).
+  \item \textbf{PE utilization}: what fraction of the time PEs are busy.
+  \item \textbf{Memory traffic and stalls} reported by the simulator.
+  \item \textbf{Accuracy} of the pruned network, only as context (no
+    retraining, so heavy pruning will hurt accuracy; that is expected and
+    not the point).
+\end{itemize}
+
+% ===========================================================================
+\section{Step 9: The Dispatcher (a Simple Rule That Picks)}
+
+If the results show that static is good enough for some layers and dynamic
+is needed for others, the practical next question is: \emph{can we predict
+which, before running?}
+
+The \textbf{dispatcher} is a simple rule that looks at cheap statistics of a
+layer (how uneven the effective work is, densities, shape) and picks static
+or dynamic. To make sure it is not just memorizing:
+\begin{itemize}
+  \item it is fitted on some layers and tested on layers it has not seen
+    (\emph{cross-validation});
+  \item it must beat an even simpler rule that only looks at the shape
+    ($K/M$);
+  \item it is compared with the best possible choice per layer (the
+    \emph{oracle}), always-static and always-dynamic.
+\end{itemize}
+If it does not beat the simple rule, we report that honestly.
+
+% ===========================================================================
+\section{Step 10: The Plan, Phase by Phase}
+
+\begin{enumerate}[label=\textbf{Phase \arabic*.},leftmargin=4.6em]
+  \item \textbf{Make sure the simulator works.} Build SegFold on a Linux
+    server (it needs $\geq$64\,GB of memory), reproduce one result from the
+    SegFold paper, and run the ladder on one small matrix. \emph{Status: the
+    settings files have been checked against the code; building has not
+    started.}
+  \item \textbf{Prepare the data and answer RQ1.} Extract the ResNet-50
+    layers and activations, make the masks, save everything as Matrix Market
+    files, and compute how uneven the effective work is for each mask.
+  \item \textbf{Run the ladder and answer RQ2 and RQ3.} Every layer
+    $\times$ mask $\times$ density $\times$ activation condition $\times$
+    variant.
+  \item \textbf{Build and test the dispatcher.}
+  \item \textbf{Extras and write-up.} DeiT-Tiny, 12.5\% density, a Spada
+    comparison if time allows; then the report and slides.
+\end{enumerate}
+
+\textbf{The three research questions, in plain words:}
+\begin{description}[font=\normalfont\bfseries,leftmargin=2.8em,style=sameline]
+  \item[RQ1] How uneven is the actual work under each pruning pattern, once
+    real activations are included?
+  \item[RQ2] How much faster is dynamic than static, does that change with
+    the pattern and density, and which trick is responsible?
+  \item[RQ3] Does the answer depend on the layer's shape, its type, or how
+    sparse its activations are?
+\end{description}
+
+% ===========================================================================
+\section{Glossary}
+
+\begin{description}[font=\normalfont\bfseries,leftmargin=1em,itemsep=1pt]
+  \item[Accelerator] A chip specialized for one kind of computation.
+  \item[Activation] The data flowing between layers; here, matrix $X$.
+  \item[CV] Coefficient of variation: standard deviation divided by mean. A
+    measure of unevenness; 0 is perfectly even.
+  \item[Density] Fraction of entries that are nonzero.
+  \item[Dynamic scheduling] Deciding what to do next while running, based
+    on the current state.
+  \item[Effective work] The multiplications a PE row really has to do, once
+    zeros in \emph{both} $W$ and $X$ are skipped.
+  \item[im2col] A rearrangement that turns a convolution into a matrix
+    multiplication.
+  \item[Load imbalance] Some workers have more to do than others, so the
+    rest wait idle.
+  \item[Lockstep] All PE rows move through the rows of $X$ together, in the
+    same order.
+  \item[MAC] Multiply--accumulate, one unit of work.
+  \item[Matched density] Comparing patterns with the same number of
+    nonzeros.
+  \item[N:M sparsity] In every group of M weights, exactly N are kept.
+  \item[PE] Processing element, one small calculator in the chip's grid.
+  \item[Pruning] Setting chosen weights to zero after training.
+  \item[ReLU] A function that turns negative numbers into zero, creating
+    activation sparsity.
+  \item[SegFold] The dynamic sparse accelerator (and its simulator) used in
+    this project.
+  \item[Static scheduling] Deciding the order of work in advance.
+  \item[Tile-wise sparsity] Pruning whole columns inside each block (tile)
+    of the weight matrix.
+  \item[Variant ladder] The sequence of SegFold settings that switches off
+    one runtime trick at a time.
+\end{description}
+
+\end{document}

@@ -1,4 +1,4 @@
-% Project tracker for CMSC818J: Dataflow Choice for Dual-Sparse LLMs
+% Project tracker for CMSC818J: Structured Sparsity vs. Dynamic Scheduling
 % Updated at every project step. Build: cd doc && latexmk -pdf tracker.tex
 \documentclass[conference,10pt]{IEEEtran}
 
@@ -11,131 +11,215 @@
 \usepackage{xcolor}
 \usepackage[hidelinks]{hyperref}
 
-\newcommand{\Nstar}{N^{\ast}}
+\newcommand{\nnz}{\operatorname{nnz}}
+\newcommand{\nz}{\operatorname{nz}}
 
 \begin{document}
 
-\title{Dataflow Choice for Dual-Sparse LLMs:\\ Prefill vs.\ Decode\\
+\title{Does Structured Sparsity Reduce the Need for\\ Dynamic Scheduling in
+Vision-Model Matrix Multiplication?\\
 \large Project Tracker --- CMSC818J, Fall 2026}
 
 \author{\IEEEauthorblockN{Chris Dollo}
 \IEEEauthorblockA{University of Maryland, College Park\\
-Last updated: November 27, 2026}}
+Last updated: November 29, 2026}}
 
 \maketitle
 
 \begin{abstract}
-This project tests whether the best sparse-accelerator dataflow for an LLM
-layer changes between prefill and decode when both weights and activations
-are sparse, and finds the token count $\Nstar$ at which the winner flips.
-Real sparsity masks from Llama-3.2-1B (Wanda weight pruning, TEAL-style
-activation thresholding) feed an analytical roofline cost model of
-inner-product, outer-product and Gustavson dataflows plus dense and
-weight-sparse-only baselines.
+Dynamic sparse-matrix accelerators use runtime scheduling to balance
+irregular work across processing elements (PEs). Pruning can instead impose
+structure on the weights before inference. This project measures, within one
+cycle-level simulator (SegFold) and on identical ResNet-50 layer matrices at
+matched density, how much dynamic scheduling adds over a static execution
+order as the weight mask changes from unstructured to N:M and tile-wise, and
+which of SegFold's runtime mechanisms is responsible. A five-step variant
+ladder isolates each mechanism, and a simple structure-aware dispatcher
+chooses the static or dynamic path per layer.
 \end{abstract}
 
 % ---------------------------------------------------------------------------
 \section{Motivation}
 
-LLM inference has two stages with very different behaviour. \emph{Prefill}
-processes the whole prompt at once and is compute-heavy. \emph{Decode}
-generates one token at a time and is memory-bound: every weight is read for
-very little arithmetic.
+Sparse GEMM accelerators such as SegFold~\cite{segfold} decide at runtime
+which work to do next and where to place it in the PE array. This handles
+irregular nonzero distributions, but the window, lookup-table mapper and
+folding network cost area and power. Structured pruning (N:M, tile-wise)
+makes the weight matrix regular by construction~\cite{tvw,highlight,elsa},
+which suggests a static execution order might be enough.
 
-Two kinds of sparsity can reduce this cost. Weight pruning zeroes 30--70\% of
-the weights, fixed after pruning~\cite{wanda}. Activation thresholding zeroes
-small activations at runtime, so the matching weight rows need not be
-read~\cite{teal}. Recent dual-sparse work exploits both, but only for decode
-at batch size~1 with a single fixed dataflow~\cite{celty}.
-
-Every linear layer computes $Y = XW$ with $X \in \mathbb{R}^{N\times K}$
-(tokens $\times$ features) and $W \in \mathbb{R}^{K\times M}$. In decode
-($N{=}1$), a zero activation $x_k$ removes all of row $k$ of $W$. In prefill,
-row $k$ can be skipped only if column $k$ of $X$ is zero for \emph{all} $N$
-tokens processed together. With independent zeros at sparsity $s$,
+Weight structure alone does not guarantee balanced work. For
+$C = WX$ with weights $W \in \mathbb{R}^{M\times K}$ and activations
+$X \in \mathbb{R}^{K\times N}$, the work for output row $i$ under a
+row-wise dataflow is
 \begin{equation}
-  P(\text{row } k \text{ skippable}) = s^{N},
+  \text{work}(i) = \sum_{k \in \nz(W[i,:])} \nnz(X[k,:]).
 \end{equation}
-which collapses quickly ($s{=}0.5$, $N{=}8$ gives 0.4\%). Weight sparsity, by
-contrast, survives for every token. Decode is therefore sparse $W$ $\times$
-sparse $x$, while prefill drifts toward sparse $W$ $\times$ mostly dense $X$:
-two different workloads that may favour different dataflows.
+A 2:4 mask equalizes $\nnz(W[i,:])$ across rows, but $\text{work}(i)$ still
+varies whenever post-ReLU activation rows have uneven density. In SegFold,
+rows of $W$ are mapped statically in consecutive blocks of 16 to the 16 PE
+rows, so the dynamic mechanisms balance work \emph{within} each 16-row block
+over time. Imbalance must therefore be measured per block, not only
+globally. Density also matters: at 50\% density, dense GEMM may beat every
+sparse engine.
 
-Prior accelerator work shows that no single SpGEMM dataflow wins on every
-input~\cite{flexagon,spada,misam}, and stage-separated LLM hardware is now
-being built~\cite{chiplet}. Whether prefill and decode want different
-dataflows therefore tells designers directly what each stage's hardware
-should run. Nobody has yet asked this question.
+Flexagon and HiT already evaluate vision workloads~\cite{flexagon,hit}, and
+HYTE and Harmonia already combine offline and runtime
+decisions~\cite{hyte,harmonia}. Neither the vision workloads nor hybrid
+scheduling is new. The open question is narrower: through a within-simulator
+ablation on identical vision-model matrices at matched density, how much does
+weight structure reduce the benefit of dynamic scheduling, and which runtime
+mechanism carries what remains?
 
-\noindent\textbf{Research question.} With realistic weight and activation
-sparsity, which SpGEMM dataflow minimizes cycles and DRAM traffic in prefill
-versus decode, and at what token count $\Nstar$ does the winner flip?
+\noindent\textbf{Research questions.}
 \begin{itemize}
-  \item \textbf{RQ1 (Collapse).} How fast does skippable activation sparsity
-    fall with $N$, compared with $s^N$?
-  \item \textbf{RQ2 (Winner per stage).} Which dataflow wins at $N{=}1$ and at
-    $N{=}64$--$1024$, and does any beat dense and weight-sparse-only GEMM in
-    prefill?
-  \item \textbf{RQ3 (Crossover).} Where is $\Nstar$, and how does it move with
-    weight and activation sparsity, token tile size $T$, and layer type?
+  \item \textbf{RQ1 (Imbalance).} At matched global density, how do
+    unstructured, N:M and tile-wise masks change effective-work imbalance
+    per row, per 16-row block and per tile, once activation sparsity is
+    included?
+  \item \textbf{RQ2 (Benefit).} How much does dynamic scheduling improve on
+    a static order within SegFold, how does that change across masks and
+    densities, and which mechanism (k selection, mapping, folding) accounts
+    for it?
+  \item \textbf{RQ3 (Dependence).} Does the benefit depend on matrix shape
+    (especially $K/M$), layer type and activation density?
 \end{itemize}
+
+\noindent\textbf{Hypotheses.}
+H1: with dense activations, structured masks remove most effective-work
+imbalance, so the dynamic benefit is small.
+H2: with sparse post-ReLU activations, a measurable benefit remains even
+under 2:4 and tile-wise masks.
+H3: the benefit grows with sparsity (50\% $<$ 25\% $<$ 12.5\% density).
+H4: wide-$K$ layers stay difficult for SegFold regardless of mask, because
+it has no $K$-tiling within a tile.
 
 % ---------------------------------------------------------------------------
 \section{Background}
 
-\subsection{SpGEMM Dataflows}
-A dataflow is a loop order, and each order skips different zeros.
-\emph{Inner product} (IP) computes each output as a dot product of a row of
-$X$ and a column of $W$, intersecting nonzero indices with no merging, but
-reads $W$ by columns. \emph{Outer product} (OP) multiplies column $k$ of $X$
-by row $k$ of $W$; it skips $k$ only under the all-zero rule but produces
-partial sums that must be merged. \emph{Gustavson} (row-wise) scales the $W$
-rows selected by each token's nonzeros, skipping per token but possibly
-re-reading a row for many tokens. Flexagon~\cite{flexagon} supports all
-three in one accelerator; Spada~\cite{spada} and Misam~\cite{misam} show the
-best choice depends on the sparsity pattern.
+\subsection{Dynamic Sparse Dataflows}
+Flexagon~\cite{flexagon} supports inner-product, outer-product and
+Gustavson dataflows in one accelerator and shows DNN layers favour
+different ones. SegFold~\cite{segfold} goes further: a sliding window picks
+which $k$ (row of $X$) to process next, a lookup-table mapper places each
+row in the PE row, and spatial/temporal folding fills idle PEs. It reports
+5.3$\times$ over the best static Flexagon dataflow, and its own ablations
+show 0.670$\times$ with a fixed $k$ order and 1.20$\times$ from the mapper.
+It was evaluated on SuiteSparse, not on vision layers. Spada~\cite{spada}
+adapts its window shape per tile, a different kind of dynamism; it is kept
+for comparison only.
 
-\subsection{Sparsity in LLMs}
-Wanda~\cite{wanda} prunes weights by $|W|\cdot\|X\|$ in one pass without
-retraining. TEAL~\cite{teal} applies per-layer magnitude thresholds to
-activations of SiLU LLMs, again training-free. Celty~\cite{celty} combines
-both in a decode-only GPU SpMSpV kernel.
+\subsection{Hybrid Scheduling}
+HYTE~\cite{hyte} picks an initial tiling offline and adjusts it at runtime.
+Harmonia~\cite{harmonia} combines offline tiling/dataflow selection with
+runtime tile-level observations. This project does not propose a new hybrid
+scheme; it measures how pruning structure changes the value of the dynamic
+part.
 
-\subsection{Analytical Modelling}
-Sparseloop~\cite{sparseloop} models sparse accelerators analytically through
-traffic, skipping and metadata costs. We follow the same approach with a
-roofline: $\text{cycles} = \max(\text{compute}, \text{DRAM bytes} /
-\text{bandwidth})$.
+\subsection{Structured Sparsity}
+Tile-wise sparsity and TVW~\cite{tvw} co-design pruning with GEMM tiles.
+HighLight~\cite{highlight} composes hierarchical structured patterns. ELSA
+and HASS~\cite{elsa,hass} choose N:M patterns or co-search sparsity with
+hardware. Profiler-gated fusion~\cite{pgf} shows sparse benefit on CNNs
+depends strongly on layer shape, with dense fallback on many ResNet layers.
 
 % ---------------------------------------------------------------------------
 \section{Setup and Design Choices}
 
-\subsection{Models and Sparsity}
-Llama-3.2-1B is the primary model, with Qwen3-1.7B as a second model if time
-allows; both use SwiGLU like larger LLMs and fit on a Colab T4 or Mac MPS.
-We run FP32 on the T4 (no native BF16; FP16 can overflow) and BF16 on MPS.
-Weights are pruned with unstructured Wanda at 30/50/70\% using 128 C4
-calibration samples. Activations are thresholded per layer to 30/50/70\%,
-giving a full $3\times3$ grid. Raw activations are captured once per pruned
-model and thresholded offline, so the grid costs no extra GPU time.
+\subsection{Workloads}
+The primary model is pretrained ResNet-50, whose post-ReLU activations give
+real, irregular activation sparsity. A dense-activation control uses the
+same layers with the activation operand made fully dense, isolating the
+weight-structure effect. DeiT-Tiny (naturally dense activations) is a
+secondary model once the ResNet pipeline works. We select 8--12
+convolution/linear layers covering a range of $M$, $N$, $K$ and $K/M$,
+including at least two wide-$K$ layers. Convolutions are lowered to GEMM
+with a documented im2col mapping; im2col cost is not modelled and only GEMM
+latency is reported. Activations come from a fixed ImageNet validation
+subset with saved image IDs and preprocessing.
 
-\subsection{Workload Coverage}
-Masks are captured on WikiText-2 for the q, k, v, o, gate, up and down
-projections in early, middle and late blocks. Attention score math is out of
-scope. Token counts are $N \in \{1, 2, 4, \dots, 1024\}$ consecutive tokens
-of one prompt; the first token is reported separately because of its
-unusually large activations. Token tile sizes are $T \in \{1, 4, 16, 64,
-\dots, N\}$.
+\subsection{Simulator Input and Scale}
+$W$ is the A operand and $X$ the B operand, both in Matrix Market format.
+SegFold keeps only the sparsity pattern, so no quantization is needed. Where
+a full layer is too large to simulate, output-tile blocks are sampled; a
+sample is accepted only if its density and the CV of effective work per row
+are within 5\% of the full layer, and full-layer statistics are always
+reported.
 
-\subsection{Cost Model}
-An own analytical model in Python/NumPy evaluates IP, OP and Gustavson plus
-two baselines (dense GEMM; weight-sparse-only GEMM). Each dataflow has an
-explicit loop nest, tile sizes and Flexagon's compressed formats with one
-fixed operand orientation. The hardware configuration (PE count, on-chip
-buffer, DRAM bandwidth, FP16 values with bitmap metadata) defaults to
-Flexagon's evaluated design; buffer size and bandwidth are swept.
+\subsection{Matched-Density Masks}
+Masks are generated from weight magnitudes at matched global density
+(Table~\ref{tab:masks}). The activation matrix is fixed across all masks of
+a layer. For every mask we report actual density, nonzeros per row, density
+per tile and effective work per row, per 16-row block and per tile.
 
-Table~\ref{tab:tools} lists the tools.
+\begin{table}[t]
+\centering
+\caption{Matched-Density Mask Grid}
+\label{tab:masks}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Density} & \textbf{Unstructured} & \textbf{N:M} & \textbf{Tile-wise/TVW} \\
+\midrule
+50\% (mandatory)   & yes & 2:4 & yes \\
+25\% (mandatory)   & yes & 1:4 & yes \\
+12.5\% (optional)  & yes & 1:8 & yes \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{SegFold Variant Ladder}
+All variants use the same 16$\times$16 PE array, 1.5\,MB L1, HBM2 via
+Ramulator2 and offline group tiling. Each step removes one runtime decision,
+and all are configuration-only (Table~\ref{tab:ladder}). The main
+dynamic-scheduling benefit is
+$\text{cycles(static)} / \text{cycles(full)}$; per-mechanism contributions
+are ratios between adjacent steps. Without the window, PE rows progress
+through $k$ in lockstep, which is what static scheduling means in this
+broadcast design. Column assignment, partial row loads and partial-sum
+spills stay dynamic in every variant and are reported as common flow
+control. A further static variant permutes $W$'s rows before simulation so
+that each 16-row block mixes high- and low-work rows (outputs are
+un-permuted for the correctness check).
+
+\begin{table}[t]
+\centering
+\caption{SegFold Variant Ladder}
+\label{tab:ladder}
+\begin{tabular}{@{}>{\raggedright}p{0.30\columnwidth}>{\raggedright\arraybackslash}p{0.60\columnwidth}@{}}
+\toprule
+\textbf{Variant} & \textbf{Change (config)} \\
+\midrule
+1. Full & All mechanisms on: window 32, out-of-order $k$, LUT mapper, folding (\texttt{ablation-baseline}) \\
+2. In-order & Fixed $k$ order (\texttt{ablation-no-k-reordering}) \\
+3. Window-1 & Window size 1, lockstep $k$ (\texttt{ablation-window-1}) \\
+4. Static & Window 1, zero-offset mapping, no folding (\texttt{breakdown-plus-tiling}) \\
+5. Static-sorted & Static, rows of $X$ ordered offline by demand \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Structure-Aware Dispatcher}
+Per layer we compute effective-work CV per row and per block, max/mean
+work, tile work variance, weight and activation density, and $K/M$. The
+dispatcher picks the static path when predicted imbalance is low, otherwise
+SegFold-full. Thresholds are fit with leave-one-layer-out cross-validation
+(leave-one-model-out once DeiT-Tiny is added) against always-static,
+always-dynamic, a one-feature rule (dynamic if $K/M > t$) and the per-layer
+oracle. It counts as useful only if it beats the one-feature rule on
+held-out layers; otherwise the negative result is reported.
+
+\subsection{Metrics}
+Simulated cycles and speedup over a dense reference; dynamic benefit and
+per-mechanism ratios; PE utilization and idle cycles; max/mean and CV of
+effective work per row, block and tile; DRAM, metadata and partial-sum
+bytes and spill counts; scheduling stall counters; and one-shot top-1
+accuracy as context only. Area and power of the dynamic mechanisms are
+cited from the artifact's synthesis reports, not newly claimed.
+
+\subsection{Tools}
+Table~\ref{tab:tools} lists the tools. The SegFold artifact requires Linux
+and at least 64\,GB RAM, so it runs on a university Linux server, not
+Colab.
 
 \begin{table}[t]
 \centering
@@ -145,107 +229,210 @@ Table~\ref{tab:tools} lists the tools.
 \toprule
 \textbf{Purpose} & \textbf{Tool} \\
 \midrule
-Model loading & PyTorch, Hugging Face Transformers \\
-Data & Hugging Face Datasets (C4, WikiText-2) \\
-Mask capture & Google Colab (T4) / Mac MPS \\
-Cost model & Python, NumPy \\
-Testing & pytest \\
-Plots & Matplotlib \\
+Models, activations, accuracy & PyTorch, torchvision, timm \\
+Masks, statistics, export & NumPy, SciPy sparse (Matrix Market) \\
+Cycle-level simulation & SegFold C++ artifact (SegFold-AE) \\
+Analytical cross-check & Sparseloop (where its model fits) \\
+Optional comparison & Spada Rust simulator \\
+Data & ImageNet validation subset \\
+Compute & University Linux server ($\geq$64\,GB RAM) \\
 Write-up & \LaTeX{} (IEEEtran) \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{Metrics}
-Skippable activation sparsity, effectual MACs, DRAM bytes (including the
-cost of compressing $X$ at runtime), roofline cycles, winner by cycles,
-$\Nstar$, and perplexity for each sparsity level.
+\subsection{Scope}
+In scope: SegFold only; ResNet-50 with 8--12 layers; 50\% and 25\%
+density; sparse and dense activations; the five-variant ladder and the
+row-permutation variant. Out of scope: RTL redesign, fine-tuning, a new
+dataflow or hybrid tiling scheme, new simulator scheduling code, and Spada
+in the main results.
 
 % ---------------------------------------------------------------------------
 \section{Phases}
 
-\subsection{Phase 1: Setup and Cost Model Skeleton (Nov 27--Dec 1)}
-The goal is a working cost model before any GPU work, since it is the
-critical path. We implement IP, OP, Gustavson and the two baselines with
-explicit loop nests, and test them on tiny hand-checked matrices, dense
-inputs and random independent masks. We expect all dataflows to match the
-dense baseline on dense inputs, and the random masks to reproduce the $s^N$
-curve that serves as the RQ1 reference.
+\subsection{Phase 1: Build and Validate SegFold}
+The goal is a trusted simulator before any real workload. We build the
+SegFold artifact on the Linux server, reproduce one published result (the
+Fig.~11 breakdown or the $k$-reordering table) from the provided configs and
+expected results, and run the five-variant ladder on one small pruned
+matrix. We expect cycle counts to move in the expected direction along the
+ladder and the built-in correctness check to pass for every variant.
 
-\subsection{Phase 2: Sparsify and Check Accuracy (Dec 1--3)}
-The goal is sparse Llama-3.2-1B variants with known accuracy cost. We measure
-dense WikiText-2 perplexity, prune with Wanda at 30/50/70\%, calibrate
-per-layer activation thresholds at 30/50/70\%, and fill a perplexity table
-over the grid. We expect modest perplexity increases at 30--50\% and a
-sharp rise at 70\%.
+\noindent\textbf{Progress: artifact audit (read-only).} We cloned
+SegFold-AE (commit \texttt{1044f1d}) and checked every config and flag the
+ladder relies on against the C++ source, without building it.
+\begin{itemize}
+  \item \emph{Confirmed.} \texttt{ablation-baseline} differs from
+    \texttt{segfold.yaml} only in tiling (group vs.\ dense). In-order and
+    window-1 each differ from it in exactly one key.
+    \texttt{b\_row\_scheduling: demand} exists and sorts rows of $X$ by PE-row
+    demand within each tile block. \texttt{init\_static\_c\_col} is an empty
+    stub. \texttt{enable\_dynamic\_scheduling} only adds a profiling cost that
+    is hard-coded to zero. \texttt{ablat\_dynmap} gives the simplified
+    partial-sum handling. The Matrix Market loader binarizes values by
+    default, and \texttt{--mtx-file}/\texttt{--mtx-file-b} feed $W$ and $X$.
+    The 0.670$\times$ $k$-reordering result compares
+    \texttt{ablation-no-k-reordering} with \texttt{ablation-baseline}
+    (published average 0.667$\times$).
+  \item \emph{Step 3$\to$4 changes two mechanisms.} Static differs from
+    window-1 in mapping (\texttt{enable\_dynamic\_routing} off plus
+    \texttt{ablat\_dynmap}) \emph{and} folding. The artifact's
+    \texttt{breakdown-plus-folding} config is exactly the intermediate point
+    (mapping off, folding on), so inserting it would restore one change per
+    step.
+  \item \emph{Mapping is disabled through routing, not the LUT.}
+    \texttt{use\_lookup\_table} stays true in the static config. With
+    dynamic routing off, lookups are never issued and placement uses offset
+    0, but LUT updates are still queued (no stall path was found).
+  \item \emph{Cycle cap.} All configs set \texttt{max\_cycle: 10000000}; a
+    run that hits it is marked failed. Large ResNet-50 layers under the
+    static variants may need a higher cap (configuration only).
+  \item \emph{Harmless differences.} \texttt{dense\_tiling\_full\_n} is
+    missing from the ablation configs but only affects dense tiling.
+    \texttt{ablation-window-1} is identical to
+    \texttt{breakdown-plus-dynmap}.
+\end{itemize}
 
-\subsection{Phase 3: Capture Masks and Measure the Collapse (Dec 4--6)}
-The goal is to answer RQ1. Hooks on all seven projections save weight masks
-and raw activations, which are thresholded offline, and skippable activation
-sparsity is computed versus $N$. We expect it to fall well below the
-per-element level by $N{=}16$, but more slowly than $s^N$ because
-activations are correlated across tokens (H1).
+\noindent\textbf{Progress: build and Table~IV reproduced.} We built SegFold
+on a UMIACS Nexus \texttt{class} compute node (Slurm, \texttt{--qos=high},
+16 cores) and reproduced the $k$-reordering table exactly.
+\begin{itemize}
+  \item \emph{Build fixes.} The artifact fetches Ramulator2 from its
+    unpinned \texttt{main} branch, which was restructured on 2026-06-27
+    (headers moved to \texttt{src/ramulator/}) and no longer compiles with
+    SegFold. We pinned it to \texttt{be93be7}, the last commit before the
+    restructure, in \texttt{csegfold/CMakeLists.txt}. Later commits also
+    change HBM2 timing, so the pin matters for cycle counts. The artifact
+    scripts need Python $\geq$3.10 (the server default is 3.9), so we use
+    the cluster's Python 3.11.11 module in a project venv.
+  \item \emph{Smoke test.} A $48^3$ synthetic run at 50\% density completes
+    in 1789 cycles.
+  \item \emph{Table~IV.} All 18 runs (3 configs $\times$ sizes 256/512/1024
+    $\times$ densities 5\%/10\%) finished in 13.7\,min with 16 parallel
+    processes and 9.6\,GB peak memory. The collected CSV is
+    \emph{identical} to \texttt{expected\_results}. Without $k$
+    reordering SegFold is 0.667$\times$ as fast on average (0.597--0.738$\times$,
+    worse at 10\% density); multiple $B$ rows per PE row gives 0.976$\times$.
+    This matches the published table and confirms the build and memory
+    backend are faithful.
+\end{itemize}
 
-\subsection{Phase 4: Run the Sweep (Dec 7--9)}
-The goal is to answer RQ2 and RQ3. We run the cost model over layers,
-the sparsity grid, $N$ and $T$, then record the winner per stage, layer and
-sparsity level and locate $\Nstar$. We expect OP/Gustavson to win decode, a
-different dataflow (close to dense) to win long prefill (H2), and $\Nstar$
-to be in the tens of tokens, growing with both sparsity levels (H3).
+\noindent\textbf{Progress: variant ladder on one synthetic matrix.} We ran
+six variants (the five-step ladder plus \texttt{breakdown-plus-folding} as
+step 3.5) on one synthetic pair shaped like a ResNet-50 layer1 $3\times3$
+convolution: $W$ is $64\times576$ (Gaussian, magnitude-pruned to 50\%,
+row-nnz CV 0.046) and $X$ is $576\times784$ (ReLU of Gaussian, 50\% dense).
+These are not real ResNet weights or activations; real layers start in
+Phase~2. Scripts and configs are in \texttt{phase1/} on the server.
+\begin{itemize}
+  \item \emph{Correctness.} All six variants pass the end-of-run check
+    (every output element equals the reference $W X$). The per-cycle
+    \texttt{run\_check()} hook is an empty stub; the real check is in
+    \texttt{main.cpp}.
+  \item \emph{Ladder structure.} A key-by-key diff shows in-order and
+    window-1 are each one change from full (siblings, not a chain:
+    window-1 re-enables $k$ reordering). The single-change chain is
+    full $\to$ window-1 $\to$ no-mapping $\to$ static $\to$ static-sorted.
+  \item \emph{Cycles.} Full 387{,}702; in-order 406{,}871; window-1
+    435{,}473; no-mapping 515{,}897; static 515{,}897; static-sorted
+    518{,}972. Ratios: $k$ reordering 1.049$\times$, window
+    1.123$\times$, LUT mapping 1.185$\times$, folding 1.000$\times$;
+    total dynamic benefit (static/full) 1.331$\times$. Cycle counts rise
+    monotonically along the chain, as expected.
+  \item \emph{Folding never fires here.} The \texttt{folding} counter is 0
+    in every variant, including full, so the folding step is a no-op on
+    this matrix rather than a measured zero benefit. Whether it fires on
+    real layers must be checked per workload.
+  \item \emph{Offline demand sort does not help here} (0.994$\times$).
+    With uniform random $X$ almost every PE row needs every row of $X$,
+    so there is little demand variation to sort by.
+\end{itemize}
 
-\subsection{Phase 5: Sensitivity and Second Model (Dec 10--11)}
-The goal is to check that $\Nstar$ reflects sparsity rather than one
-hardware choice. We sweep on-chip buffer size and DRAM bandwidth and, if
-time allows, run Qwen3-1.7B through the same pipeline. We expect $\Nstar$
-to shift with hardware but keep the same qualitative trend across models.
+\subsection{Phase 2: Extract Layers and Measure Imbalance}
+The goal is to answer RQ1. We extract the selected ResNet-50 layers and
+activations, generate matched-density masks at 50\% and 25\%, export $W$
+and $X$ as Matrix Market files, and compute effective-work statistics per
+row, block and tile. We expect structured masks to cut imbalance sharply
+with dense activations but leave clear per-block imbalance with post-ReLU
+activations (H1, H2).
 
-\subsection{Phase 6: Write-Up (Dec 12--14)}
-The goal is the final deliverables. We write a six-page workshop-style
-report, prepare class slides and clean the repository and notebook. We
-expect a headline plot of the winning dataflow versus $N$ with $\Nstar$
-marked, plus collapse, traffic, winner-map and roofline figures.
+\subsection{Phase 3: Run the Variant Ladder}
+The goal is to answer RQ2 and RQ3. We run all five variants plus the
+row-permutation variant on every layer, mask and activation condition. We
+expect a small dynamic benefit for structured masks with dense activations,
+a larger one with sparse activations and at lower density (H3), $k$
+reordering to carry most of the remaining benefit, and wide-$K$ layers to
+stay slow for all variants (H4).
+
+\subsection{Phase 4: Dispatcher and Wide-K Probe}
+The goal is a validated decision boundary. We fit the dispatcher with
+cross-validation, compare it with the baselines, and, if time allows,
+probe wide-$K$ layers with row decomposition. Targets: within 5\% of the
+oracle in geometric-mean latency on held-out layers, fewer dynamic
+invocations than always-dynamic, and a win over the $K/M$ rule.
+
+\subsection{Phase 5: Extensions and Write-Up}
+The goal is the final deliverables. If time allows we add DeiT-Tiny,
+12.5\% density and a separate Spada comparison. We then write a 6--8 page
+report and slides, and release the matrices, masks, scripts and SegFold
+configurations.
 
 % ---------------------------------------------------------------------------
-\begin{thebibliography}{9}
-
-\bibitem{celty}
-R.~Yin and P.~Panda, ``Celty: SpMSpV GPU kernel and SIMT co-design for
-efficient dual-sparse LLM inference,'' in \emph{Proc. ICCAD}, 2026,
-arXiv:2608.01536.
+\begin{thebibliography}{99}
 
 \bibitem{flexagon}
-F.~Mu\~noz-Mart\'inez, R.~Garg, M.~Pellauer, J.~L.~Abell\'an, M.~E.~Acacio,
-and T.~Krishna, ``Flexagon: A multi-dataflow sparse-sparse matrix
-multiplication accelerator for efficient DNN processing,'' in \emph{Proc.
-ASPLOS}, 2023.
+F.~Mu\~noz-Mart\'inez \emph{et al.}, ``Flexagon: A multi-dataflow
+sparse-sparse matrix multiplication accelerator for efficient DNN
+processing,'' in \emph{Proc. ASPLOS}, 2023.
 
 \bibitem{spada}
 Z.~Li \emph{et al.}, ``Spada: Accelerating sparse matrix multiplication with
 adaptive dataflow,'' in \emph{Proc. ASPLOS}, 2023.
 
-\bibitem{misam}
-S.~Yadav, A.~Namjoo, and B.~Asgari, ``Misam: Machine learning assisted
-dataflow selection in accelerators for sparse matrix multiplication,'' in
-\emph{Proc. MICRO}, 2025.
+\bibitem{segfold}
+X.~Wu \emph{et al.}, ``SegFold: Accelerating sparse GEMM with a
+fine-grained dynamic dataflow,'' arXiv:2606.26701, 2026.
+
+\bibitem{hyte}
+X.~Li, Z.~Li, and M.~Gao, ``HYTE: Flexible tiling for sparse accelerators
+via hybrid static-dynamic approaches,'' in \emph{Proc. ISCA}, 2025.
+
+\bibitem{harmonia}
+J.~Yang \emph{et al.}, ``Harmonia: A unified hierarchical scheduling
+framework for sparse matrix multiplication,'' in \emph{Proc. ISCA}, 2026.
+
+\bibitem{tvw}
+C.~Guo \emph{et al.}, ``Accelerating sparse DNN models without
+hardware-support via tile-wise sparsity,'' 2020; and ``Accelerating sparse
+DNNs based on tiled GEMM,'' \emph{IEEE Trans. Comput.}, 2024.
+
+\bibitem{highlight}
+Y.~N.~Wu \emph{et al.}, ``HighLight: Efficient and flexible DNN
+acceleration with hierarchical structured sparsity,'' in \emph{Proc.
+MICRO}, 2023.
+
+\bibitem{elsa}
+N.-C.~Huang \emph{et al.}, ``ELSA: Exploiting layer-wise N:M sparsity for
+vision transformer acceleration,'' in \emph{Proc. CVPR Workshops}, 2024.
+
+\bibitem{hass}
+Z.~Yu \emph{et al.}, ``HASS: Hardware-aware sparsity search for dataflow DNN
+accelerator,'' arXiv:2406.03088, 2024.
+
+\bibitem{hit}
+T.~Xiang \emph{et al.}, ``HiT: A unified sparsity-adaptive architecture for
+high-throughput matrix multiplication,'' in \emph{Proc. ISCA}, 2026.
+
+\bibitem{pgf}
+J.~Vap, P.~Kogge, and R.~Shehayib, ``Profiler-gated fusion of V:N:M sparse
+tensor-core kernels for by-construction non-regressive CNN speedups,'' in
+\emph{Proc. MICRO}, 2026.
 
 \bibitem{sparseloop}
 Y.~N.~Wu, P.-A.~Tsai, A.~Parashar, V.~Sze, and J.~S.~Emer, ``Sparseloop: An
 analytical approach to sparse tensor accelerator modeling,'' in \emph{Proc.
 MICRO}, 2022.
-
-\bibitem{wanda}
-M.~Sun, Z.~Liu, A.~Bair, and J.~Z.~Kolter, ``A simple and effective pruning
-approach for large language models,'' in \emph{Proc. ICLR}, 2024.
-
-\bibitem{teal}
-J.~Liu, P.~Ponnusamy, T.~Cai, H.~Guo, Y.~Kim, and B.~Athiwaratkun,
-``Training-free activation sparsity in large language models,'' in
-\emph{Proc. ICLR}, 2025.
-
-\bibitem{chiplet}
-Zhu \emph{et al.}, ``One chiplet to build them all: Cost-efficient hardware
-specialization for stage-separated LLM inference,'' in \emph{Proc. MICRO},
-2026.
 
 \end{thebibliography}
 

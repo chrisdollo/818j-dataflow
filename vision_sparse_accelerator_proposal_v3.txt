@@ -1,0 +1,195 @@
+CMSC818J PROJECT PROPOSAL (REVISED, v3)
+
+Does Structured Sparsity Reduce the Need for Dynamic Scheduling in Vision-Model Matrix Multiplication?
+
+
+1. RESEARCH QUESTION
+
+Dynamic sparse-matrix accelerators use runtime scheduling to handle irregular nonzero distributions and balance work across processing elements (PEs). Pruning, however, can impose structure on the weight matrix before inference. This project asks:
+
+At matched overall weight density, do N:M or tile-wise pruning patterns reduce effective work imbalance enough that a static execution order performs nearly as well as dynamic scheduling? And does irregular activation sparsity keep dynamic scheduling useful even when the weights are structured?
+
+The project does not claim that sparse accelerators have never been evaluated on DNNs; Flexagon and HiT already include vision workloads. It also does not claim that hybrid static/dynamic scheduling is new; HYTE and Harmonia already combine offline and runtime decisions. The narrower question is how much dynamic scheduling actually adds, measured within one simulator (SegFold), on the same vision-model matrices, as the weight-mask structure and density change, and which of SegFold's runtime mechanisms is responsible for that benefit.
+
+Scope decision (v3): the experiments use a single accelerator, SegFold. Earlier versions also used Spada, but "dynamic" means something different in each design: SegFold decides at runtime which work to do next and where it is placed in the PE array, while Spada adapts the shape of its processing window per tile, which is closer to adapting the dataflow. Measuring both would compare two different mechanisms under one label. Spada remains in the prior-work comparison and is an optional extension (Section 5.7).
+
+
+2. PRIOR WORK AND COMPARISON
+
+Paper | Approach and workloads | Reported result / relevance
+
+Flexagon, ASPLOS 2023 [1] | Supports IP, OP, and Gustavson SpMSpM dataflows; evaluates eight DNNs including AlexNet, VGG-16, and ResNet-50. | 4.59x, 1.71x, and 1.35x average speedups over SIGMA-like, SpArch-like, and GAMMA-like designs. Establishes that DNN layers can favor different dataflows. Serves as SegFold's static-dataflow baseline.
+
+Spada, ASPLOS 2023 [2] | Window-based adaptive dataflow, profiling, and load balancing; sparse matrices and compressed NN workloads. | 1.44x average speedup across its evaluated workloads. Its runtime adaptation (window shape per tile) is a different kind of dynamism from SegFold's; not used in the main experiments.
+
+SegFold, 2026 [3] | Fine-grained dynamic dataflow: runtime selection of which k (row of the right-hand operand) to process next from a sliding window, a lookup-table mapper that places each B row in the PE row, and spatial/temporal folding; evaluated on SuiteSparse matrices, not ResNet/ViT layer matrices. | 5.3x over the best static dataflow configuration, where the static baseline is Flexagon (IP, OP, or Gustavson per tile, modeled in STONNE), not a static version of SegFold. 1.95x over Spada. Internal ablations: fixing the k order drops performance to 0.670x; the lookup-table mapper is 1.20x faster than zero-offset mapping. Underperforms Spada on a scale-free matrix and on two of three wide matrices (no K-tiling within a tile). Open-source cycle-level artifact; the platform for this project.
+
+HYTE, ISCA 2025 [4] | Hybrid static-dynamic tiling for sparse accelerators: an offline scheduler picks a near-optimal initial tiling scheme, then runtime mechanisms adjust it. | Closest prior art to this project's dispatcher. This project does not propose a new hybrid tiling scheme; it measures how pruning structure changes the value of the dynamic part.
+
+Harmonia, ISCA 2026 [5] | Offline tiling/dataflow selection plus runtime tile-level observations for adaptive scheduling and load balance. | Reports 1.75x higher performance and 2.47x better energy efficiency than its cited baselines. A generic tile-level adaptive scheduler would overlap with this work.
+
+Tile-Wise Sparsity (2020) and TVW (2024) [6] | Co-design pruning structure with GEMM tiles; TVW combines tile-level structure with 2:4 sparsity. | TVW reports average GPU speedups of 1.85x over dense, 2.75x over block sparsity, and 22.18x over unstructured sparsity. Tile-wise/TVW sparsity is not new by itself.
+
+HighLight, MICRO 2023 [7] | Hierarchical structured sparsity composes simple patterns to support varied sparsity levels. | Up to 6.4x better geometric-mean EDP across its evaluated workloads. Shows structured patterns can reduce hardware flexibility costs.
+
+ELSA (CVPR Workshops 2024) and HASS (2024) [8] | ELSA chooses layer-wise N:M sparsity for ViTs; HASS co-optimizes unstructured weight/activation sparsity and dataflow hardware. | ELSA: 2.9x FLOP reduction for Swin-B and DeiT-B with marginal accuracy loss. HASS: 1.3x-4.2x efficiency over its baselines. Generic "first to co-search sparsity and hardware" claims are not defensible.
+
+HiT, ISCA 2026 [9] | Unified architecture for highly sparse, moderately sparse, and dense matrix multiplication; evaluates ResNet-50 and VGG-16 layers lowered with im2col. | 1.93x higher geometric-mean performance/area and 1.64x lower energy than Trapezoid. Vision-model evaluation is already established.
+
+Profiler-Gated Fusion, MICRO 2026 [10] | Fused im2col/V:N:M sparse-GEMM convolution with per-layer profiling and dense fallback; CNNs on an RTX 4080. | At 2:16 V:N:M, up to 1.13x end-to-end speedup for VGG-19; several ResNet/DenseNet models fall back to dense (~1.00x). Sparse benefit depends strongly on layer shape.
+
+These numbers come from different hardware, simulators, workloads, and baselines, so they cannot be ranked against each other. This project compares methods on identical matrices, in one simulator, with one common set of metrics.
+
+
+3. UNADDRESSED CHALLENGE
+
+Prior work shows separately that dynamic scheduling helps irregular sparse workloads and that structured pruning makes computation more regular. The reviewed literature does not establish, through a within-simulator ablation on identical vision-model layer matrices at matched density, how much N:M or tile-wise weight structure reduces the benefit of SegFold-style dynamic scheduling.
+
+Three points make this non-trivial:
+
+(a) Weight nonzeros per row are the wrong measure of imbalance. For C = W x X (W: M x K weights, X: K x N activations), the work for output row i under a row-wise dataflow is
+
+    work(i) = sum over k in nz(W[i,:]) of nnz(X[k,:]).
+
+A 2:4 mask makes nnz(W[i,:]) identical for every row by construction, but work(i) still varies whenever post-ReLU activation rows have uneven density. Weight structure alone does not guarantee balanced work.
+
+(b) Density matters. At 50% weight density, dense GEMM may beat every SpGEMM engine, so the static-versus-dynamic question has to be studied at densities where sparse execution is competitive.
+
+(c) In SegFold, the assignment of output rows to PE rows is already static: W's rows are split into consecutive blocks of 16, and row i of a block always occupies PE row i. Rows of X are broadcast to every PE row that needs them. The dynamic mechanisms therefore balance work among the 16 rows of a block over time (by letting PE rows progress through k at different rates), not across the whole matrix. Imbalance must be measured per 16-row block, not only globally.
+
+
+4. RESEARCH QUESTIONS AND HYPOTHESES
+
+RQ1. At matched global density, how do unstructured, N:M, and tile-wise masks change effective-work imbalance (per row, per 16-row block, and per tile), once activation sparsity is included?
+
+RQ2. Within SegFold, how much does dynamic scheduling improve on a static execution order, how does that benefit change across mask patterns and densities, and which runtime mechanism (k selection, mapping, folding) accounts for it?
+
+RQ3. Does the benefit depend on matrix shape (especially K/M), layer type, and activation density (sparse post-ReLU vs. dense)?
+
+H1. With dense activations, structured masks remove most effective-work imbalance, so dynamic scheduling's benefit over static execution is small.
+H2. With sparse post-ReLU activations, a measurable dynamic-scheduling benefit remains even under 2:4 and tile-wise masks, because activation irregularity re-introduces imbalance.
+H3. The dynamic-scheduling benefit grows with sparsity (smaller at 50% density, larger at 25% and 12.5%).
+H4. Wide-K layers remain difficult for SegFold regardless of mask, consistent with its published K-tiling limitation.
+
+H1 is not true by construction: it is a claim about effective work, which depends on the activation operand, not about weight nonzeros per row.
+
+
+5. SOLUTION AND EXPERIMENTAL METHOD
+
+5.1 Workloads and inputs
+- Primary model: pretrained ResNet-50 (post-ReLU activations give real, irregular activation sparsity).
+- Control: the same ResNet-50 layers with dense activations (zeros replaced by the pre-activation values, or the activation operand made fully dense). This isolates the weight-structure effect from the activation effect.
+- Secondary model: DeiT-Tiny (naturally dense activations), only once the ResNet pipeline works. Activation zeros are never created with an unreported threshold.
+- Select 8-12 convolution/linear layers covering a range of M, N, K and K/M, including at least two wide-K layers.
+- Lower convolution layers to GEMM with a documented im2col mapping. The im2col transformation cost is not modeled by the simulator; the project reports GEMM-only latency and states this explicitly.
+- Capture activations from a fixed ImageNet validation subset; save matrices, image IDs, and preprocessing details.
+- Simulator input: W is passed as the A operand (--mtx-file) and X as the B operand (--mtx-file-b), both in Matrix Market format. The SegFold loader keeps only the sparsity pattern (every nonzero becomes 1), so floating-point weights and activations need no quantization, and results depend only on where the nonzeros are.
+
+5.2 Simulator scale
+Full ResNet-50 im2col matrices (N in the thousands, K up to about 4.6k) are larger than the synthetic matrices in SegFold's sensitivity studies. Where a full layer is too large to simulate, sample output-tile blocks. A sample is accepted only if its density and its coefficient of variation (CV) of effective work per row are within 5% of the full layer's values; the full-layer statistics are always computed and reported.
+
+5.3 Matched-density pruning
+For each selected weight matrix, generate masks from magnitude scores at matched global density:
+
+Density (nonzeros) | Unstructured | N:M | Tile-wise/TVW
+50% (mandatory) | yes | 2:4 | yes
+25% (mandatory) | yes | 1:4 | yes
+12.5% (optional) | yes | 1:8 | yes
+
+The activation matrix is held fixed across all masks of a layer. For every mask, report actual density, weight nonzeros per row, density per tile, and effective work per row, per 16-row block, and per tile. Differences are never attributed to structure when densities do not match.
+
+5.4 Execution methods: SegFold variant ladder
+All variants run in the same SegFold simulator with the same memory hierarchy (1.5 MB L1, HBM2 via Ramulator2), the same 16x16 PE array, and the same offline tiling. Each step removes one runtime decision, so the difference between adjacent steps isolates one mechanism. All variants are configuration-only; no simulator code changes are required.
+
+1. SegFold-full (configs/ablation-baseline.yaml): all runtime mechanisms on. A sliding window of 32 k values with out-of-order selection, the lookup-table mapper, and spatial folding. This is the artifact's own reference configuration for its ablations; it matches segfold.yaml except that it uses the offline group tiling shared by every other variant.
+2. SegFold-in-order (configs/ablation-no-k-reordering.yaml): the window is kept, but k is processed in a fixed order. Differs from SegFold-full in this one setting. This is the setting behind the paper's 0.670x result.
+3. SegFold-window-1 (configs/ablation-window-1.yaml): window size 1, so all PE rows in a block move through k in lockstep. Mapping and folding still on. Differs from SegFold-full only in window size.
+4. SegFold-static (configs/breakdown-plus-tiling.yaml): window size 1, lookup-table mapping off (zero-offset placement, with the matching simplified partial-sum handling, ablat_dynmap), spatial folding off, same offline group tiling as SegFold-full. This is the main static baseline.
+5. SegFold-static-sorted: SegFold-static with b_row_scheduling set to "demand", so the rows of X are ordered once, before execution, by how many PE rows need them. Fully static but structure-aware; tests whether an offline ordering can recover the dynamic benefit.
+
+The main dynamic-scheduling benefit is defined as cycles(SegFold-static) / cycles(SegFold-full). Per-mechanism contributions are the cycle ratios between adjacent steps of the ladder.
+
+What "static" means here. In SegFold, rows of X are broadcast to all PE rows that need them, so with the window removed, PE rows progress through k in lockstep. The paper describes this as resembling "a constrained outer-product scheme." This is not a confound to be removed: each PE row still accumulates its own output row, and lockstep progress through k is what static scheduling means in a broadcast design. Giving each PE row its own independent k order would require separate fetches of X's rows per PE row, which would be a different accelerator rather than a static SegFold. The report will describe the static baseline as lockstep-k scheduling.
+
+What remains dynamic in every variant. Assignment of output columns to PE columns happens when each column first appears (the simulator's static column-assignment path, init_static_c_col, is an unimplemented stub), partial X rows are loaded when buffers fill, and overflow partial sums spill to the per-row scratchpad. These are treated as flow control common to all variants and are reported, not removed.
+
+Flags not used. enable_dynamic_scheduling is not used as the static switch: in the artifact it only adds a profiling cost that is hard-coded to zero and does not change execution. breakdown-base.yaml is not used as the static baseline because it also changes the tiling method, which would mix a tiling change into the scheduling comparison. For the same reason, segfold.yaml (which uses dense tiling) is run only as a reference to match the paper's published numbers, not as a step of the ladder.
+
+5.5 Free static balancing (preprocessing only)
+Because SegFold maps W's rows to PE rows in consecutive blocks of 16, permuting W's rows before simulation is itself a static load-balancing policy. A row permutation that mixes high- and low-work rows within each block is evaluated as an additional static variant (SegFold-static with permuted rows). Outputs are un-permuted for the correctness check. This needs only Python preprocessing.
+
+5.6 Proposed policy: structure-aware dispatcher
+For each layer, compute: effective-work CV per row and per 16-row block, max/mean effective work, tile effective-work variance, weight density, activation density, and K/M. Choose the static path (SegFold-static or SegFold-static-sorted) when predicted imbalance is low, and SegFold-full otherwise. The contribution is a measured decision boundary and a simple policy over existing configurations, not a new dataflow and not a new hybrid tiling scheme (see HYTE [4]).
+
+Evaluation without overfitting:
+- Thresholds are fit on one set of layers and tested on held-out layers (leave-one-layer-out cross-validation; leave-one-model-out once DeiT-Tiny is added).
+- Baselines: always-static, always-dynamic, a one-feature rule ("dynamic if K/M > t"), and the per-layer oracle.
+- The dispatcher counts as useful only if it beats the one-feature rule on held-out layers. If it does not, that negative result is reported.
+
+5.7 Optional extensions
+- Wide-K layers (H4): SegFold has no K-tiling within a tile. The artifact's row-decomposition option (enable_decompose_a_row with num_split) splits columns of W with many nonzeros so fewer PE rows demand the same row of X at once. It is not K-tiling, but it is a configuration-only probe of the same bottleneck and is evaluated on the wide-K layers if time allows.
+- Spada as a second kind of dynamism: if time allows, Spada versus Spada with a fixed window is run as a separate comparison of runtime dataflow adaptation, reported apart from the SegFold results and not presented as a replication of them.
+
+
+6. METRICS AND EXPECTED OUTCOME
+
+Same metrics for every variant:
+- Simulated cycles and speedup over the same dense reference.
+- Dynamic-scheduling benefit: cycles(SegFold-static) / cycles(SegFold-full), plus the per-mechanism ratios along the variant ladder.
+- PE utilization and PE idle cycles.
+- Load imbalance: max/mean effective work per PE row; CV of effective work per row, per 16-row block, and per tile (weight-only nonzero statistics are reported for reference only).
+- DRAM bytes, index/metadata bytes, partial-sum traffic, and scratchpad spill counts.
+- Simulator stall counters relevant to scheduling (for example, rows of X skipped for lack of capacity, switch idle cycles), as exposed in the artifact's statistics output.
+- Top-1 accuracy after one-shot pruning (no fine-tuning). Reported as context only; the research question concerns hardware behavior, and one-shot accuracy at 25% and 12.5% density is expected to be low.
+
+Area and power: cycle counts do not capture the hardware cost of the dynamic mechanisms (window logic, lookup table, folding network). The artifact includes synthesis reports for SegFold's lookup-table bank and other modules; these may be cited to indicate the cost of the components a static design could omit, with their process and assumptions stated. No new silicon claims are made.
+
+Expected outcome: a decision boundary, as a function of mask structure, weight density, activation density, and K/M, that shows when structured pruning makes static execution competitive and when activation irregularity keeps dynamic scheduling worthwhile, together with which SegFold mechanism carries the remaining benefit.
+
+Success targets (to test, not guaranteed):
+- Dispatcher within 5% of the per-layer oracle in geometric-mean latency on held-out layers.
+- Dispatcher invokes the dynamic path on fewer layers than always-dynamic.
+- Dispatcher outperforms the one-feature K/M rule on held-out layers.
+
+
+7. TOOLS, SIMULATORS, AND DATA
+
+- PyTorch + torchvision / timm: pretrained models, inference, layer and activation extraction, accuracy evaluation.
+- NumPy + SciPy sparse: mask generation, CSR matrices, Matrix Market export, row permutation, effective-work statistics, sampling checks.
+- SegFold C++ cycle-level artifact (simulator, configs, ablation scripts, expected results): https://github.com/PolyArch/SegFold-AE
+- Sparseloop: https://arxiv.org/abs/2205.05826 (analytical data-movement and energy estimates where its model fits; not a replacement for scheduler simulation).
+- Optional: Spada Rust simulator, https://github.com/tsinghua-ideal/spada-sim (Section 5.7 only).
+- Dataset: fixed ImageNet validation subset with saved image IDs and preprocessing; a small public subset for pipeline debugging.
+
+Practical constraint: the SegFold artifact documentation lists Linux and at least 64 GB RAM. Use a university Linux server; do not assume free Colab will run it.
+
+
+8. MILESTONES, SCOPE, AND DELIVERABLES
+
+Weeks 1-2: Build the SegFold artifact. Reproduce one published result (for example, the Fig. 11 breakdown or the k-reordering table) from the provided configs and expected-results files. Run the five-variant ladder on one small pruned matrix and confirm that cycle counts move in the expected direction and that the built-in correctness check passes for every variant.
+Weeks 3-4: Extract ResNet-50 layers and activations; generate matched-density masks at 50% and 25%; export W and X as Matrix Market files; compute effective-work statistics per row, block, and tile (answers RQ1).
+Weeks 5-6: Run the variant ladder on all layers, masks, and both activation conditions, plus the row-permutation variant (RQ2, RQ3).
+Week 7: Dispatcher fitting, cross-validation, and baselines; optional wide-K row-decomposition probe.
+Week 8: DeiT-Tiny, 12.5% density, and Spada comparison if time allows; write-up and presentation.
+
+In scope: SegFold only; ResNet-50 with 8-12 layers; 50% and 25% density; sparse and dense activation conditions; the five-variant ladder and the row-permutation variant.
+Out of scope: full RTL redesign, fine-tuning, a new dataflow or hybrid tiling scheme, new simulator scheduling code (static column assignment is left unimplemented), and Spada in the main results.
+
+Deliverables: reproducible layer matrices, activations, and masks; pruning/extraction/export scripts; the SegFold configurations used for each variant; latency, utilization, imbalance, metadata, and accuracy plots; per-mechanism benefit breakdown; dispatcher cross-validation results; a 6-8 page report.
+
+The project succeeds if it answers: under matched model, layer, density, and hardware assumptions, when does weight structure remove enough irregularity that SegFold's dynamic scheduling is no longer worth its cost, which of its mechanisms still matters when it is, and when does activation sparsity keep it worthwhile?
+
+
+REFERENCES
+
+[1] F. Muñoz-Martínez et al., "Flexagon: A Multi-Dataflow Sparse-Sparse Matrix Multiplication Accelerator for Efficient DNN Processing," ASPLOS, 2023. https://doi.org/10.1145/3582016.3582069
+[2] Z. Li et al., "Spada: Accelerating Sparse Matrix Multiplication with Adaptive Dataflow," ASPLOS, 2023. https://doi.org/10.1145/3575693.3575706
+[3] X. Wu et al., "SegFold: Accelerating Sparse GEMM with a Fine-Grained Dynamic Dataflow," arXiv:2606.26701, 2026. https://arxiv.org/abs/2606.26701 ; artifact: https://github.com/PolyArch/SegFold-AE
+[4] X. Li, Z. Li, and M. Gao, "HYTE: Flexible Tiling for Sparse Accelerators via Hybrid Static-Dynamic Approaches," ISCA, 2025. https://doi.org/10.1145/3695053.3731044
+[5] J. Yang et al., "Harmonia: A Unified Hierarchical Scheduling Framework for Sparse Matrix Multiplication," ISCA, 2026. https://doi.org/10.1109/ISCA66397.2026.00151
+[6] C. Guo et al., "Accelerating Sparse DNN Models without Hardware-Support via Tile-Wise Sparsity," 2020; and "Accelerating Sparse DNNs Based on Tiled GEMM," IEEE Transactions on Computers, 2024. https://arxiv.org/abs/2008.13006 ; https://arxiv.org/abs/2402.10876
+[7] Y. N. Wu et al., "HighLight: Efficient and Flexible DNN Acceleration with Hierarchical Structured Sparsity," MICRO, 2023. https://ieeexplore.ieee.org/document/10411351
+[8] N.-C. Huang et al., "ELSA: Exploiting Layer-wise N:M Sparsity for Vision Transformer Acceleration," CVPR Workshops, 2024, https://arxiv.org/abs/2409.09708; Z. Yu et al., "HASS: Hardware-Aware Sparsity Search for Dataflow DNN Accelerator," 2024, https://arxiv.org/abs/2406.03088
+[9] T. Xiang et al., "HiT: A Unified Sparsity-Adaptive Architecture for High-Throughput Matrix Multiplication," ISCA, 2026. https://doi.org/10.1109/ISCA66397.2026.00187
+[10] J. Vap, P. Kogge, and R. Shehayib, "Profiler-Gated Fusion of V:N:M Sparse Tensor-Core Kernels for By-Construction Non-Regressive CNN Speedups," MICRO, 2026. https://spice.cs.umd.edu/2026_papers/Profiler-Gated.pdf
+[11] Y. N. Wu et al., "Sparseloop: An Analytical Approach to Sparse Tensor Accelerator Modeling," MICRO, 2022. https://arxiv.org/abs/2205.05826

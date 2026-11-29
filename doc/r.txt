@@ -1,0 +1,42 @@
+CMSC818J PROJECT - MOUNTING THE REMOTE FOLDER
+==============================================
+
+The "remote" folder in this directory is an SSHFS mount of:
+  cdollo@nexusclass.umiacs.umd.edu:/fs/classhomes/cdollo/cmsc818J
+
+It only shows your server files while it is mounted.
+
+
+WHEN YOU START WORKING
+----------------------
+1. Connect to the UMD VPN if the server needs it (off campus).
+
+2. Mount the folder (paste into Terminal):
+
+   sshfs cdollo@nexusclass.umiacs.umd.edu:/fs/classhomes/cdollo/cmsc818J "/Users/chrisdollo/Documents/Masters/UMD/818J Data Specific Architectures/Project/remote" -o reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,volname=cmsc818J
+
+3. Open the "remote" folder in VS Code.
+
+
+WHEN YOU STOP WORKING
+---------------------
+1. Save your files and close VS Code (or at least close that folder).
+
+2. Unmount:
+
+   cd ~
+   umount "/Users/chrisdollo/Documents/Masters/UMD/818J Data Specific Architectures/Project/remote"
+
+   If it says "Resource busy", something still has the folder open.
+   Close it and try again, or add -f to force it:
+
+   umount -f "/Users/chrisdollo/Documents/Masters/UMD/818J Data Specific Architectures/Project/remote"
+
+
+IF THE FOLDER GIVES "Input/output error"
+----------------------------------------
+This means the connection died (after sleep, a Wi-Fi change or a VPN drop).
+Force unmount, then mount again with the command from step 2 above:
+
+   cd ~
+   umount -f "/Users/chrisdollo/Documents/Masters/UMD/818J Data Specific Architectures/Project/remote"
